@@ -123,7 +123,8 @@ AI agent                          Splunk MCP Server                 this app
 ├── config.env                        # image, timezone, ports (tracked, no secrets)
 ├── .env.example                      # template for the gitignored .env (secrets)
 ├── Makefile                          # dev targets (make help)
-├── tests/                            # offline unit tests of the handler (make test)
+├── examples/agent.py                 # example agent: discovers tools with search(), then calls them
+├── tests/                            # offline tests of the handler and of the agent (make test)
 ├── licenses/                         # optional splunk.lic (gitignored)
 └── scripts/                          # compose-up, REST helper, env and license loaders
 ```
@@ -216,6 +217,44 @@ The persistent handler keeps the registry in memory for 30 seconds (`CACHE_TTL` 
 missing from the answer: pass `refresh=true`. Errors are never cached. The cache is
 per process and the registry is read with the system token, so it does not depend on the
 caller.
+
+## Example agent
+
+[`examples/agent.py`](examples/agent.py) is a small client that uses `search()` the way
+the tool is meant to be used: it does **not** load the Splunk MCP Server's tool list. It
+only knows two meta tools, `search` (this app's tool) and `call_tool(name, arguments)`,
+and works in three steps: find the tools for a task, read the arguments of the one it
+picks (`schema=compact`), call it. Standard library only (Python 3.9+).
+
+```bash
+make mcp-token                                        # once: token stored outside the repo
+make agent TASK="which indexes exist and how big are they?"
+make agent TASK="..." AGENT_ARGS="--mode llm"         # or call examples/agent.py directly
+```
+
+| Mode | What drives it |
+|---|---|
+| `scripted` | No LLM: a fixed flow that ranks the tools for the task, reads the compact schema of the best allowed matches and runs the first one that needs no argument. Good to see the pattern and to check the setup. |
+| `llm` | An LLM calls `search` and `call_tool` itself. Any OpenAI-compatible chat API with tool calling: set `OPENAI_API_KEY` and `LLM_MODEL` (and `OPENAI_BASE_URL` for another provider) in the environment. |
+| `auto` (default) | `llm` when both variables are set, otherwise `scripted`. |
+
+The model only ever sees the two meta tools, so its context stays small however many
+tools the MCP Server has. Safety defaults of the example:
+
+- `call_tool` only runs tools matching `--allow` (default `^splunk_(get|list|find)_`, the
+  metadata tools). `splunk_run_query` and the rest are refused **before** reaching
+  Splunk, and the refusal is returned to the model as an error. Widen it on purpose, for
+  example `--allow '^splunk_(get|list|find)_|^splunk_run_query$'`: the tools have no
+  read-only annotation (see Known limits), so the regex is the only guard.
+- The bearer token comes from `~/.config/splunk-code-mode/headers`, is never printed and
+  is only sent over https (or to localhost). `--insecure` (self-signed local cert) is
+  refused for any other host. The LLM API key is read from the environment only.
+- `--max-steps` (default 8) bounds the loop; results handed to the model are truncated.
+
+`make test` covers the agent offline against local HTTP stubs of the MCP server and of
+the chat API. The scripted mode was run against the local stack; the `llm` mode was
+exercised end to end with a stub that replays scripted model replies, **not** with a real
+model, so check the prompt and the tool-calling format with your own provider.
 
 ## Verified behaviour
 
