@@ -1,0 +1,40 @@
+name: splunk-code-mode
+
+services:
+  so1:
+    hostname: so1
+    container_name: scm-so1
+    image: ${SPLUNK_IMAGE:?set SPLUNK_IMAGE in config.env}
+    platform: linux/amd64
+    environment:
+      SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
+      SPLUNK_START_ARGS: --accept-license
+      # The splunk/splunk image reads the admin password from SPLUNK_PASSWORD.
+      SPLUNK_PASSWORD: ${SPLUNK_ADMIN_PASSWORD:-}
+      # Splunkbase: set SPLUNKBASE_USER / SPLUNKBASE_PASS in project .env (see .env.example)
+      SPLUNKBASE_USERNAME: ${SPLUNKBASE_USER:-}
+      SPLUNKBASE_PASSWORD: ${SPLUNKBASE_PASS:-}
+      # app/7931 = Splunk MCP Server (provides /services/mcp and the tool registry).
+      # If the download fails (404, etc.), replace the /release/VERSION/ segment with a
+      # current release from https://splunkbase.splunk.com/app/7931 . The image downloads
+      # SPLUNK_APPS_URL only on the first start of an empty so1-etc volume.
+      SPLUNK_APPS_URL: https://splunkbase.splunk.com/app/7931/release/2.2.0/download/
+      TZ: ${TZ:?set TZ in config.env}
+      # Optional license file. Left unset unless scripts/compose-up.sh finds
+      # licenses/splunk.lic. Never set it to a path that does not exist.
+      SPLUNK_LICENSE_URI:
+    volumes:
+      - so1-var:/opt/splunk/var
+      - so1-etc:/opt/splunk/etc
+      # The app under development, live from the working tree. Edits to default/ need
+      # `make restart`; Splunk writes UI changes to app/local/ (gitignored).
+      - ./app:/opt/splunk/etc/apps/splunk_code_mode
+      - ./licenses:/opt/splunk-licenses:ro
+    ports:
+      - "127.0.0.1:${SPLUNK_WEB_PORT:-8000}:8000" # Splunk Web UI (localhost only)
+      - "127.0.0.1:${SPLUNK_MGMT_PORT:-8089}:8089" # Management API / MCP Server (localhost only)
+    restart: unless-stopped
+
+volumes:
+  so1-var:
+  so1-etc:

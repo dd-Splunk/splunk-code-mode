@@ -1,0 +1,42 @@
+# Environment files (contain secrets). The template .env.example is tracked; the global
+# gitignore of this machine ignores .env.* so it is re-included here.
+.env
+!.env.example
+
+# Local Cursor MCP config (written by make mcp-token; the token itself lives outside the repo)
+.cursor/mcp.json
+.cursor/mcp.json.backup.*
+
+# Machine-local Compose override
+docker-compose.override.yml
+
+# Splunk app instance overrides; not part of the packaged app
+app/local/
+app/metadata/local.meta
+
+# Build output (make package)
+dist/
+
+# Splunk license dropped in by the user (licenses/README.md is tracked)
+licenses/*
+!licenses/README.md
+*.lic
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Editors
+.vscode/*
+.idea/
+*.swp
+
+# Certificates and key material
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx

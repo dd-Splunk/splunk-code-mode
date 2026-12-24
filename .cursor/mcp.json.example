@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "splunk-mcp-server": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote@0.15.2",
+        "https://localhost:8089/services/mcp",
+        "--header-file",
+        "/Users/REPLACE_ME/.config/splunk-code-mode/headers"
+      ],
+      "env": {
+        "NODE_TLS_REJECT_UNAUTHORIZED": "0"
+      }
+    }
+  }
+}

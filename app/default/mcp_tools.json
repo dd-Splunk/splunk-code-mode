@@ -1,0 +1,88 @@
+{
+  "external_app_id": "splunk_code_mode",
+  "tools": [
+    {
+      "name": "search",
+      "title": "Search MCP tools",
+      "description": "Search the tools registered in the Splunk MCP Server (progressive tool discovery, same pattern as Cloudflare's Code Mode search()). Returns a compact list (name, app, description, tags, active) filtered by keywords, app or tag, instead of loading every tool schema into the model context. Call this first when you don't know which tools are available. Use detail=<tool name> for the full definition and input schema of one tool, offset=<n> to paginate, include_description=false for an ultra-compact list. READ-ONLY: it only discovers tools, it never runs them.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Keywords to filter tools. Every word must match the tool name, description, tags or origin app. Example: 'alert notable' or 'index list'."
+          },
+          "app": {
+            "type": "string",
+            "description": "Filter by origin app id (external_app_id), e.g. 'SplunkEnterpriseSecurity' or 'splunk_code_mode'."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Filter by a single tag."
+          },
+          "active_only": {
+            "type": "boolean",
+            "description": "Only return tools currently enabled in the MCP Server. Default: true."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of tools to return. Default: 25, max: 100."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Number of matching tools to skip, for pagination. Default: 0. Use with limit to walk through large registries."
+          },
+          "include_description": {
+            "type": "boolean",
+            "description": "Set to false for an ultra-compact list (name, app, tags, active only, no description). Default: true."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Name of one tool. Returns its full stored definition, including the complete input schema, instead of the compact list."
+          }
+        }
+      },
+      "_meta": {
+        "external_app_id": "splunk_code_mode",
+        "external_app_registered": true,
+        "tags": ["mcp", "tools", "discovery", "search", "meta", "code_mode", "read"],
+        "examples": [
+          {
+            "name": "Find alert-related tools",
+            "description": "List the enabled tools whose name, description or tags mention alerts",
+            "arguments": { "query": "alert", "limit": 10 },
+            "expected_use": "The user asks what tools exist for alerts and the agent does not know them yet"
+          },
+          {
+            "name": "Get one tool's schema",
+            "description": "Fetch the full definition and input schema of a single tool",
+            "arguments": { "detail": "splunk_run_query" },
+            "expected_use": "The agent picked a tool from the compact list and needs its exact arguments"
+          }
+        ],
+        "execution": {
+          "type": "api",
+          "method": "POST",
+          "endpoint": "/services/splunk_code_mode/search",
+          "headers": {
+            "Accept": "application/json",
+            "Content-Type": "application/json"
+          },
+          "params": {
+            "output_mode": "json"
+          },
+          "body": {
+            "query": "$query$",
+            "app": "$app$",
+            "tag": "$tag$",
+            "active_only": "$active_only$",
+            "limit": "$limit$",
+            "offset": "$offset$",
+            "include_description": "$include_description$",
+            "detail": "$detail$"
+          }
+        }
+      }
+    }
+  ]
+}
