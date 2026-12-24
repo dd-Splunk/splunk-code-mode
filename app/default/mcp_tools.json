@@ -4,13 +4,17 @@
     {
       "name": "search",
       "title": "Search MCP tools",
-      "description": "Search the tools registered in the Splunk MCP Server (progressive tool discovery, same pattern as Cloudflare's Code Mode search()). Returns a compact list (name, app, description, tags, active) filtered by keywords, app or tag, instead of loading every tool schema into the model context. Call this first when you don't know which tools are available. Use detail=<tool name> for the full definition and input schema of one tool, offset=<n> to paginate, include_description=false for an ultra-compact list. READ-ONLY: it only discovers tools, it never runs them.",
+      "description": "Search the tools registered in the Splunk MCP Server (progressive tool discovery, same pattern as Cloudflare's Code Mode search()). Call this first when you don't know which tools exist, instead of loading every tool schema into the model context. Three ways to use it: (1) query=<keywords> filters tools (every word must match); (2) task=<what you want to do, in plain language> returns the most relevant tools ranked best first; (3) detail=<tool name> returns the definition of one tool, with schema=compact for a short argument list (or schema=none for names only) and properties=a,b to keep only some arguments. Lists are compact (name, app, tags, active, description); use offset=<n> to paginate and include_description=false for an ultra-compact list. The registry is cached for a few seconds; refresh=true forces a re-read. READ-ONLY: it only discovers tools, it never runs them.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "query": {
             "type": "string",
             "description": "Keywords to filter tools. Every word must match the tool name, description, tags or origin app. Example: 'alert notable' or 'index list'."
+          },
+          "task": {
+            "type": "string",
+            "description": "What you want to do, in plain language, e.g. 'investigate notable events' or 'check index sizes'. Returns the relevant tools ranked by relevance (any word may match), instead of the strict `query` filter. Combine with app/tag to narrow down."
           },
           "app": {
             "type": "string",
@@ -38,26 +42,74 @@
           },
           "detail": {
             "type": "string",
-            "description": "Name of one tool. Returns its full stored definition, including the complete input schema, instead of the compact list."
+            "description": "Name of one tool. Returns its stored definition, including the input schema (see `schema` and `properties` to get less), instead of the list."
+          },
+          "schema": {
+            "type": "string",
+            "enum": [
+              "full",
+              "compact",
+              "none"
+            ],
+            "description": "Only with `detail`. full (default): the complete stored definition. compact: argument names with type, required flag, enum/default and a short description. none: description and argument names only."
+          },
+          "properties": {
+            "type": "string",
+            "description": "Only with `detail`. Comma-separated argument names to keep, e.g. 'query,earliest_time'. Unknown names are reported in `unknown_properties`."
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "Set to true to bypass the registry cache (a few seconds) and re-read it. Default: false."
           }
         }
       },
       "_meta": {
         "external_app_id": "splunk_code_mode",
         "external_app_registered": true,
-        "tags": ["mcp", "tools", "discovery", "search", "meta", "code_mode", "read"],
+        "tags": [
+          "mcp",
+          "tools",
+          "discovery",
+          "search",
+          "meta",
+          "code_mode",
+          "read"
+        ],
         "examples": [
+          {
+            "name": "Find tools for a task",
+            "description": "Rank the tools by relevance to a task described in plain language",
+            "arguments": {
+              "task": "investigate notable events",
+              "limit": 5
+            },
+            "expected_use": "The agent has a goal but does not know the tool names"
+          },
           {
             "name": "Find alert-related tools",
             "description": "List the enabled tools whose name, description or tags mention alerts",
-            "arguments": { "query": "alert", "limit": 10 },
+            "arguments": {
+              "query": "alert",
+              "limit": 10
+            },
             "expected_use": "The user asks what tools exist for alerts and the agent does not know them yet"
           },
           {
-            "name": "Get one tool's schema",
+            "name": "Get one tool's short schema",
+            "description": "Fetch only the argument names, types and required flags of a single tool",
+            "arguments": {
+              "detail": "splunk_run_query",
+              "schema": "compact"
+            },
+            "expected_use": "The agent picked a tool from the list and needs its arguments without the full schema"
+          },
+          {
+            "name": "Get one tool's full schema",
             "description": "Fetch the full definition and input schema of a single tool",
-            "arguments": { "detail": "splunk_run_query" },
-            "expected_use": "The agent picked a tool from the compact list and needs its exact arguments"
+            "arguments": {
+              "detail": "splunk_run_query"
+            },
+            "expected_use": "The agent needs every detail of a tool's input schema"
           }
         ],
         "execution": {
@@ -79,7 +131,11 @@
             "limit": "$limit$",
             "offset": "$offset$",
             "include_description": "$include_description$",
-            "detail": "$detail$"
+            "detail": "$detail$",
+            "task": "$task$",
+            "schema": "$schema$",
+            "properties": "$properties$",
+            "refresh": "$refresh$"
           }
         }
       }

@@ -14,7 +14,7 @@ export DC SPLUNK_IMAGE TZ SPLUNK_WEB_PORT SPLUNK_MGMT_PORT
 # Default arguments for make search (JSON body of the search tool)
 ARGS ?= {"query": "", "limit": 10}
 
-.PHONY: help up down restart logs status clean clean-y register search registry check package \
+.PHONY: help up down restart logs status clean clean-y register search registry check test package \
 	mcp-token mcp-verify mcp-park
 
 help: ## Show targets
@@ -73,6 +73,9 @@ mcp-park: ## Remove the server from .cursor/mcp.json and delete the token file
 check: ## Syntax-check the Python handlers and btool-check the app in the container
 	@python3 -m py_compile app/bin/*.py && echo "Python: OK"
 	@docker exec -u splunk $(CONTAINER) /opt/splunk/bin/splunk btool check --app=$(APP_ID) && echo "btool: OK"
+
+test: ## Offline unit tests of the search handler (no Splunk needed)
+	@PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
 package: ## Build dist/splunk_code_mode.spl from app/
 	@mkdir -p $(DIST)

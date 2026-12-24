@@ -22,10 +22,22 @@ Tool arguments:
   limit               maximum number of results (default 25, max 100)
   offset              number of results to skip (pagination, default 0)
   include_description false for an ultra-compact list (default true)
-  detail              name of one tool: full definition (schema included)
+  task                natural-language task: tools ranked by relevance (any word
+                      may match; best first) instead of the strict `query` filter
+  detail              name of one tool: its definition (schema included)
+  schema              with `detail`: "full" (default), "compact" (argument names,
+                      types, required flags, short descriptions) or "none"
+                      (description and argument names only)
+  properties          with `detail`: only these arguments (comma separated)
+  refresh             true: bypass the registry cache for this call
+
+The registry is cached in memory for CACHE_TTL seconds (the persistent handler
+stays alive between calls); the `cache` field of the response says whether the
+answer came from the cache.
 """
 import json
 import re
+import time
 from urllib.parse import parse_qsl
 
 import splunk.rest as rest
@@ -36,6 +48,13 @@ KV = "/servicesNS/nobody/Splunk_MCP_Server/storage/collections/data"
 PREFER_REST = True
 DEFAULT_LIMIT = 25
 MAX_LIMIT = 100
+CACHE_TTL = 30          # seconds; the registry changes rarely, searches come in bursts
+SCHEMA_MODES = ("full", "compact", "none")
+DESC_MAX = 160          # characters kept per description in task suggestions / compact schemas
+
+# Registry cache (module level: the persistent handler process outlives requests).
+# The registry is read with the system token, so it does not depend on the caller.
+_CACHE = {"ts": 0.0, "value": None}
 
 
 def _get_json(session_key, path):
@@ -126,6 +145,22 @@ def _load_registry(session_key):
     return tools, enabled_names, "kv", None
 
 
+def _load_registry_cached(session_key, refresh=False):
+    """_load_registry() behind a small TTL cache. Returns (*registry, cache_info).
+
+    Only successful reads are cached: an error is retried on the next call.
+    """
+    now = time.time()
+    value = _CACHE["value"]
+    if not refresh and value is not None and now - _CACHE["ts"] < CACHE_TTL:
+        return value + ({"hit": True, "age_s": round(now - _CACHE["ts"], 1),
+                         "ttl_s": CACHE_TTL},)
+    registry = _load_registry(session_key)
+    if registry[3] is None:
+        _CACHE["ts"], _CACHE["value"] = now, registry
+    return registry + ({"hit": False, "age_s": 0.0, "ttl_s": CACHE_TTL},)
+
+
 # ---------------------------------------------------------------------------
 # Normalisation and filters
 # ---------------------------------------------------------------------------
@@ -198,6 +233,138 @@ def _summary(tool, enabled_names, include_description):
     if include_description:
         summary["description"] = tool.get("description") or ""
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Task-based suggestions
+# ---------------------------------------------------------------------------
+
+_STOPWORDS = frozenset((
+    "a an and are as at be by can do for from get how i in into is it list me my "
+    "of on or show so that the their then there these this to tool tools use used "
+    "using want what when which with would you your please need find give make"
+).split())
+
+
+def _stem(word):
+    """Very light stemming so 'alerts', 'alerting' and 'alert' meet.
+
+    Both sides of a comparison are stemmed the same way, so it only has to be
+    consistent: plural and -ing/-ed endings are dropped, then a final 'e', which
+    makes 'size'/'sizes' and 'fire'/'fired' meet.
+    """
+    if len(word) > 4 and word.endswith("ies"):
+        word = word[:-3] + "y"
+    elif len(word) > 4 and word.endswith(("sses", "shes", "ches", "xes", "zes")):
+        word = word[:-2]
+    elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
+    if len(word) > 5 and word.endswith("ing"):
+        word = word[:-3]
+    elif len(word) > 4 and word.endswith("ed"):
+        word = word[:-2]
+    if len(word) > 3 and word.endswith("e"):
+        word = word[:-1]
+    return word
+
+
+def _tokens(text):
+    return [_stem(w) for w in re.findall(r"[a-z0-9]+", (text or "").lower())
+            if w not in _STOPWORDS and len(w) > 1]
+
+
+def _score_task(tool, terms):
+    """Relevance of one tool for the task terms: (score, matched terms).
+
+    Weights: name 3, tags 2, description 1, origin app 1; a term counts once per
+    field. A term matches a token when equal or when one is a prefix of the other
+    (length >= 4), so 'notable' meets 'notables'.
+    """
+    fields = (
+        (3, set(_tokens((tool.get("name") or "").replace("_", " ")))),
+        (2, set(_tokens(" ".join(_tags_of(tool))))),
+        (1, set(_tokens(tool.get("description") or ""))),
+        (1, set(_tokens(_app_of(tool).replace("_", " ")))),
+    )
+    score, matched = 0, []
+    for term in terms:
+        hit = False
+        for weight, tokens in fields:
+            if any(term == t or (len(term) >= 4 and len(t) >= 4
+                                 and (t.startswith(term) or term.startswith(t)))
+                   for t in tokens):
+                score += weight
+                hit = True
+        if hit:
+            matched.append(term)
+    return score, matched
+
+
+def _short(text, limit=DESC_MAX):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
+
+
+# ---------------------------------------------------------------------------
+# Partial schemas
+# ---------------------------------------------------------------------------
+
+def _csv(value):
+    if isinstance(value, (list, tuple)):
+        items = value
+    else:
+        items = str(value or "").split(",")
+    return [str(i).strip() for i in items if str(i).strip()]
+
+
+def _input_schema(tool):
+    schema = tool.get("inputSchema") or tool.get("input_schema") or {}
+    return schema if isinstance(schema, dict) else {}
+
+
+def _shape_tool(tool, enabled_names, schema_mode, wanted):
+    """Definition of one tool, trimmed according to `schema` and `properties`.
+
+    Returns (definition, unknown_properties).
+    """
+    schema = _input_schema(tool)
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = [r for r in (schema.get("required") or []) if isinstance(r, str)]
+    unknown = [w for w in wanted if w not in props]
+    if wanted:
+        props = {k: v for k, v in props.items() if k in wanted}
+        required = [r for r in required if r in wanted]
+
+    if schema_mode == "full":
+        full = dict(tool)
+        if wanted:
+            trimmed = dict(schema)
+            trimmed["properties"] = props
+            if "required" in schema:
+                trimmed["required"] = required
+            full["inputSchema"] = trimmed
+        return full, unknown
+
+    summary = _summary(tool, enabled_names, True)
+    out = {"name": summary["name"], "title": tool.get("title") or "",
+           "app": summary["app"], "tags": summary["tags"], "active": summary["active"],
+           "description": tool.get("description") or ""}
+    if schema_mode == "none":
+        out["arguments"] = [{"name": k, "required": k in required} for k in props]
+        return out, unknown
+
+    arguments = {}
+    for key, spec in props.items():
+        spec = spec if isinstance(spec, dict) else {}
+        entry = {"type": spec.get("type", "any"), "required": key in required}
+        for attr in ("enum", "default", "minimum", "maximum"):
+            if attr in spec:
+                entry[attr] = spec[attr]
+        if spec.get("description"):
+            entry["description"] = _short(spec["description"], 100)
+        arguments[key] = entry
+    out["arguments"] = arguments
+    return out, unknown
 
 
 def _as_bool(value, default=True):
@@ -284,19 +451,32 @@ class SearchHandler(PersistentServerConnectionApplication):
             val = args.get(name)
             return default if val is None else val
 
-        tools, enabled_names, source, error = _load_registry(session_key)
+        refresh = _as_bool(arg("refresh", False), False)
+        tools, enabled_names, source, error, cache = _load_registry_cached(
+            session_key, refresh)
         if error:
             return self._reply({"ok": False, "error": error}, 500)
 
-        # Detail mode: full definition of a single tool (input schema included).
+        # Detail mode: definition of a single tool, optionally with a partial schema.
         detail = arg("detail")
         if detail:
+            schema_mode = str(arg("schema", "full") or "full").lower()
+            if schema_mode not in SCHEMA_MODES:
+                return self._reply({"ok": False, "error": "schema must be one of: %s"
+                                    % ", ".join(SCHEMA_MODES)}, 400)
             for tool in tools:
                 if detail in (_active_name(tool), tool.get("name"), tool.get("tool_id")):
-                    return self._reply({"ok": True, "source": source, "tool": tool})
+                    shaped, unknown = _shape_tool(
+                        tool, enabled_names, schema_mode, _csv(arg("properties")))
+                    reply = {"ok": True, "source": source, "cache": cache,
+                             "schema": schema_mode, "tool": shaped}
+                    if unknown:
+                        reply["unknown_properties"] = unknown
+                    return self._reply(reply)
             return self._reply({"ok": False, "error": "tool not found: %s" % detail}, 404)
 
         query = str(arg("query", "") or "")
+        task = str(arg("task", "") or "")
         app = str(arg("app", "") or "")
         tag = str(arg("tag", "") or "")
         active_only = _as_bool(arg("active_only", True), True)
@@ -304,24 +484,49 @@ class SearchHandler(PersistentServerConnectionApplication):
         limit = max(1, min(_as_int(arg("limit", DEFAULT_LIMIT), DEFAULT_LIMIT), MAX_LIMIT))
         offset = max(0, _as_int(arg("offset", 0), 0))
 
+        # Task mode: rank by relevance (any term may match) instead of the AND filter.
+        terms = list(dict.fromkeys(_tokens(task))) if task else []
+        if task and not terms:
+            return self._reply({"ok": False, "error": "task has no usable keyword"}, 400)
+
         selected = []
         for tool in tools:
-            if not _matches(tool, query, app, tag):
+            if not _matches(tool, "" if terms else query, app, tag):
                 continue
             summary = _summary(tool, enabled_names, include_description)
             if active_only and not summary["active"]:
                 continue
+            if terms:
+                score, matched = _score_task(tool, terms)
+                if not score:
+                    continue
+                summary["score"] = score
+                summary["matched"] = matched
+                if include_description:
+                    summary["description"] = _short(summary["description"])
             selected.append(summary)
+        if terms:
+            selected.sort(key=lambda t: (-t["score"], t["name"]))
 
         page = selected[offset:offset + limit]
-        return self._reply({
+        reply = {
             "ok": True,
             "source": source,
+            "cache": cache,
             "total": len(selected),
             "offset": offset,
             "returned": len(page),
             "tools": page,
-            "hint": "Use detail=<name> for the full schema of one tool, "
-                    "offset=<n> to paginate, include_description=false for an "
-                    "ultra-compact list.",
-        })
+        }
+        if terms:
+            reply["mode"] = "task"
+            reply["terms"] = terms
+            reply["hint"] = ("Tools ranked by relevance to the task. Use detail=<name> "
+                             "(schema=compact, properties=a,b to trim) for the arguments "
+                             "of the one you pick.")
+        else:
+            reply["hint"] = ("Use detail=<name> for the schema of one tool (schema=compact "
+                             "for a short one), task=<what you want to do> for ranked "
+                             "suggestions, offset=<n> to paginate, "
+                             "include_description=false for an ultra-compact list.")
+        return self._reply(reply)

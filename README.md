@@ -55,7 +55,8 @@ does and tells you whether it will connect.
 2. `make restart` — restarts Splunk so it reloads `.conf` files and the persistent
    Python handlers, then re-registers the tool.
 3. `make search ARGS='{...}'` to call the handler, `make registry` to dump the raw
-   MCP registry, `make check` for a Python syntax check and `btool check`.
+   MCP registry, `make check` for a Python syntax check and `btool check`, `make test`
+   for the offline unit tests (no Splunk needed; the `splunk.*` modules are stubbed).
 4. `make package` builds `dist/splunk_code_mode.spl` for installation elsewhere.
 
 `make help` lists every target. `make clean` removes the containers and volumes (the
@@ -98,8 +99,11 @@ AI agent                          Splunk MCP Server                 this app
    |                                    |                              |-- GET /services/mcp_tools
    |<--------- compact list ------------| <-------- filtered summary --|   (fallback: KV mcp_tools)
    |                                    |                              |
-   |--- tools/call search({detail}) --->| ---------------------------->|-- full definition
-   |<--------- one tool's schema -------| <----------------------------|   of a single tool
+   |--- tools/call search({task}) ----->| ---------------------------->|-- tools ranked by
+   |<--------- best matches first ------| <----------------------------|   relevance to the task
+   |                                    |                              |
+   |--- tools/call search({detail}) --->| ---------------------------->|-- definition of a single
+   |<--------- one tool's schema -------| <----------------------------|   tool (full or partial)
 ```
 
 ## Repository layout
@@ -113,12 +117,13 @@ AI agent                          Splunk MCP Server                 this app
 │   │   ├── tools.conf                # same tool for Splunk Cloud's native registrar
 │   │   └── restmap.conf              # endpoints /splunk_code_mode/search and /autoregister
 │   └── bin/
-│       ├── search_tools.py           # handler: reads the registry (REST then KV), filters, summarises
+│       ├── search_tools.py           # handler: reads the registry (REST then KV, cached), filters, ranks, trims schemas
 │       └── autoregister.py           # registers and enables the tool via /services/mcp_tools
 ├── compose.yml                       # Splunk Enterprise + MCP Server, app/ bind-mounted
 ├── config.env                        # image, timezone, ports (tracked, no secrets)
 ├── .env.example                      # template for the gitignored .env (secrets)
 ├── Makefile                          # dev targets (make help)
+├── tests/                            # offline unit tests of the handler (make test)
 ├── licenses/                         # optional splunk.lic (gitignored)
 └── scripts/                          # compose-up, REST helper, env and license loaders
 ```
@@ -171,16 +176,46 @@ out of the process list.
 | Argument | Default | Purpose |
 |---|---|---|
 | `query` | "" | Keywords; all must match name/description/tags/app |
+| `task` | "" | A task in plain language: tools **ranked by relevance** (any word may match), best first. Replaces `query`; combine with `app`/`tag` |
 | `app` | "" | Filter by origin app (`external_app_id`) |
 | `tag` | "" | Filter by tag |
 | `active_only` | true | Only enabled tools |
 | `limit` | 25 | Max 100 |
 | `offset` | 0 | Results to skip (pagination) |
 | `include_description` | true | `false` for an ultra-compact list (name, app, tags, active) |
-| `detail` | "" | Name of a tool: full definition (schema included) |
+| `detail` | "" | Name of a tool: its definition (schema included) instead of the list |
+| `schema` | full | With `detail`: `full` (stored definition), `compact` (argument names, types, required flags, enum/default, one-line descriptions) or `none` (description and argument names only) |
+| `properties` | "" | With `detail`: comma-separated arguments to keep; unknown names come back in `unknown_properties` |
+| `refresh` | false | Bypass the registry cache for this call |
 
 By default the response is **compact**: that is where the token savings are.
-A tool's full input schema is only fetched on demand, via `detail`.
+A tool's input schema is only fetched on demand, via `detail`, and can be trimmed
+further. For `splunk_run_query` (9 arguments) the answer is about 5.7 KB with
+`schema=full`, 2.9 KB with `compact` and 1.7 KB with `none`; `properties=query` keeps
+just that argument.
+
+### Task-based suggestions
+
+`task` is for an agent that knows its goal but not the tool names: `{"task": "which
+alerts fired recently"}`. Words are lower-cased, filler words (`the`, `show`, `list`, `get`,
+...) are dropped and the rest is lightly stemmed (`alerts`/`alerting`, `size`/`sizes`,
+`fired`/`fire`). A tool scores 3 per term found in its name, 2 in its tags, 1 in its
+description and 1 in its app id; tools with no match are left out. Each result carries
+its `score` and the `matched` terms, and the response lists the `terms` used. This is
+keyword scoring, not semantic search: a task phrased with words absent from the tool
+metadata finds nothing, in which case fall back to `query` or a wider list. A task that
+mixes two goals ranks the tool family with more matching words first; ask for a larger
+`limit` or split the task.
+
+### Cache
+
+The persistent handler keeps the registry in memory for 30 seconds (`CACHE_TTL` in
+`search_tools.py`), so a burst of `search` / `detail` calls costs one read of
+`/services/mcp_tools` instead of three requests each. Every response has
+`cache: {hit, age_s, ttl_s}`. A tool enabled or registered in the last 30 seconds may be
+missing from the answer: pass `refresh=true`. Errors are never cached. The cache is
+per process and the registry is read with the system token, so it does not depend on the
+caller.
 
 ## Verified behaviour
 
@@ -199,8 +234,11 @@ Tested end to end on Splunk Enterprise 10.6.1 with Splunk MCP Server 2.2.0, thro
   they are dropped, so the defaults apply.
 - An error reply (`ok: false`, HTTP 404 for an unknown `detail`) comes back to the agent as
   an MCP error carrying the message.
+- The MCP Server validates the arguments against `inputSchema` before calling the handler
+  (for example `schema=huge` is refused with `'huge' is not one of ['full', 'compact',
+  'none']`), and wraps the handler's answer as `{"results": [<response>]}`.
 - Splunk keeps persistent handlers running: after editing `app/bin/*.py`, run
-  `make restart` to load the new code.
+  `make restart` to load the new code (the registry cache is lost on restart too).
 
 ## Known limits (first step)
 
@@ -208,13 +246,14 @@ Tested end to end on Splunk Enterprise 10.6.1 with Splunk MCP Server 2.2.0, thro
   connect anyway. The token gain therefore depends on the client (some load
   everything, others can be configured to expose only `search`).
 - **Read-only**: `search()` only discovers, it executes nothing.
-- No `execute()` yet: that would be step 2 (chaining tool calls in a sandbox), which
+- No `execute()` yet: that is step 3 of the roadmap (chaining tool calls in a sandbox), which
   needs more security and audit work — and would complete Cloudflare's
   `search()` / `execute()` pair.
 
 ## Next steps (Code Mode roadmap)
 
 1. ~~`search()`: progressive discovery of the registry~~ (this app).
-2. Refine: partial schemas, task-based tool suggestions, caching.
+2. ~~Refine: partial schemas (`schema`, `properties`), task-based suggestions (`task`),
+   registry cache~~ (this app).
 3. `execute()`: a second tool that chains several calls in a restricted sandbox
    (the real Code Mode), with logging to the Splunk audit trail.
